@@ -18,7 +18,14 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from . import service
 from .db import init_db
 from .errors import DomainError
-from .schemas import AttachIn, DetachIn, SynthesizeIn, TransferIn
+from .schemas import (
+    AttachIn,
+    DetachIn,
+    PledgeIn,
+    ReleaseIn,
+    SynthesizeIn,
+    TransferIn,
+)
 
 
 @asynccontextmanager
@@ -37,6 +44,7 @@ def create_app() -> FastAPI:
         openapi_tags=[
             {"name": "meta", "description": "健康检查与账本概览"},
             {"name": "write", "description": "合成 / 装配 / 拆出 / 整包过户（均按入账时点持有人核验操作地址）"},
+            {"name": "pledge", "description": "质押登记与解押（质押随装备走；在押整包禁止过户）"},
             {"name": "query", "description": "凭装备号 + 流水号核对入账后的装配链与持有人"},
             {"name": "ledger", "description": "流水与装备台账查询"},
         ],
@@ -98,11 +106,15 @@ def create_app() -> FastAPI:
                 "POST /api/assembly/attach",
                 "POST /api/assembly/detach",
                 "POST /api/transfer",
+                "POST /api/pledge",
+                "POST /api/pledge/release",
                 "GET  /api/query/chain?equipment_id=&txn_no=",
                 "GET  /api/equipment/{eq_id}",
                 "GET  /api/transactions",
                 "GET  /api/transactions/{txn_no}",
                 "GET  /api/equipment",
+                "GET  /api/pledges",
+                "GET  /api/pledges/{pledge_no}",
             ],
         }
 
@@ -140,10 +152,29 @@ def create_app() -> FastAPI:
     @app.post(
         "/api/transfer",
         tags=["write"],
-        summary="最外层整包过户（写入量与包内件数无关，子件随包换主）",
+        summary="最外层整包过户（写入量与包内件数无关，子件随包换主；在押则整笔退回）",
     )
     def transfer(body: TransferIn) -> dict[str, Any]:
         return service.transfer(body)
+
+    # ---------------------------------------------------------- 质押
+
+    @app.post(
+        "/api/pledge",
+        tags=["pledge"],
+        status_code=201,
+        summary="登记质押：凭装备号 + 操作地址 + 质权人地址取得质押单号（每件仅一笔在押）",
+    )
+    def pledge(body: PledgeIn) -> dict[str, Any]:
+        return service.pledge(body)
+
+    @app.post(
+        "/api/pledge/release",
+        tags=["pledge"],
+        summary="解押：只有质押单上登记的质权人能凭单号解除",
+    )
+    def release(body: ReleaseIn) -> dict[str, Any]:
+        return service.release(body)
 
     # ---------------------------------------------------------- 读操作
 
@@ -158,7 +189,7 @@ def create_app() -> FastAPI:
     ) -> dict[str, Any]:
         return service.query_chain(equipment_id, txn_no)
 
-    @app.get("/api/equipment/{eq_id}", tags=["ledger"], summary="查装备当前所在根包、持有人与装配链")
+    @app.get("/api/equipment/{eq_id}", tags=["ledger"], summary="查装备当前根包、持有人、装配链与质押状态")
     def get_equipment(eq_id: str) -> dict[str, Any]:
         return service.get_equipment_current(eq_id)
 
@@ -173,6 +204,18 @@ def create_app() -> FastAPI:
     @app.get("/api/transactions/{txn_no}", tags=["ledger"], summary="查单笔流水详情")
     def get_transaction(txn_no: str) -> dict[str, Any]:
         return service.get_transaction(txn_no)
+
+    @app.get("/api/pledges", tags=["pledge"], summary="质押单列表（可按 ACTIVE/RELEASED 过滤）")
+    def list_pledges(
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+        status: str | None = Query(None, description="ACTIVE 或 RELEASED；省略则全部"),
+    ) -> dict[str, Any]:
+        return service.list_pledges(limit=limit, offset=offset, status=status)
+
+    @app.get("/api/pledges/{pledge_no}", tags=["pledge"], summary="凭质押单号查详情")
+    def get_pledge(pledge_no: str) -> dict[str, Any]:
+        return service.get_pledge_by_no(pledge_no)
 
     return app
 

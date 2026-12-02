@@ -10,6 +10,8 @@
   -> 整包过户 -> 子件禁止直接过户 -> 原持有人旧地址被拒
   -> Bob 拆出 CORE（含下属 GEM，归属拆出前持有人 Bob）
   -> CORE 包再过户给 Carol
+  -> 质押：深层 GEM 质押给 Carol -> 随 CORE 换包 -> 两包过户结果不同
+     -> 非质权人解押被拒 -> 质权人凭单号解押 -> 解押后过户成功
   -> 交割员凭 GEM + 四笔流水核对“当时归谁”
 
 每次运行使用带时间戳的装备号，因此可对同一个已运行的服务反复执行；
@@ -193,7 +195,91 @@ def main() -> int:
                {"root_eq_id": core, "operator": BOB, "to_address": CAROL})
     check(tr2["result"]["holder"] == CAROL, "CORE 整包过户给 Carol")
 
-    # 7) 交割员核对：凭 GEM 装备号 + 四笔流水号查历史
+    # 7) 质押故事：质押件随包装/拆而换包，两包的过户结果不同；解押后可过户
+    print("\n" + "-" * 78)
+    print("质押演示：GEM 质押给 Carol -> 随 CORE 换包 -> 两包过户结果 -> 解押后过户")
+    print("-" * 78)
+    p_armor = f"{PREFIX}-P-ARMOR"
+    p_core = f"{PREFIX}-P-CORE"
+    p_gem = f"{PREFIX}-P-GEM"
+
+    for eq, name in ((p_armor, "质押战甲"), (p_core, "质押核心"), (p_gem, "质押宝石")):
+        call("POST", "/api/equipment/synthesize",
+             {"eq_id": eq, "name": name, "initial_holder": ALICE, "operator": ALICE}, 201)
+    call("POST", "/api/assembly/attach",
+         {"child_eq_id": p_core, "parent_eq_id": p_armor, "operator": ALICE})
+    call("POST", "/api/assembly/attach",
+         {"child_eq_id": p_gem, "parent_eq_id": p_core, "operator": ALICE})
+
+    # 7.1 最深层的 GEM 可作担保：提交装备号 + 操作地址（须为持有人）+ 质权人地址
+    pl = call("POST", "/api/pledge",
+              {"eq_id": p_gem, "operator": ALICE, "pledgee": CAROL}, 201)
+    pledge_no = pl["pledge_no"]
+    check(pledge_no.startswith("PL-"), f"取得质押单号 {pledge_no}")
+    check(pl["result"]["pledgor"] == ALICE and pl["result"]["pledgee"] == CAROL,
+          "质押单登记出质人 Alice 与质权人 Carol")
+    check(pl["result"]["current_root_eq_id"] == p_armor, "质押时 GEM 位于 ARMOR 整包内")
+
+    # 7.2 负例：同一件装备重复质押
+    r = call("POST", "/api/pledge",
+             {"eq_id": p_gem, "operator": ALICE, "pledgee": BOB}, 409)
+    check(r["error"]["code"] == "PLEDGE_EXISTS", "同一装备第二笔未解除质押被拒")
+
+    # 7.3 负例：非持有人地址登记质押
+    r = call("POST", "/api/pledge",
+             {"eq_id": p_gem, "operator": BOB, "pledgee": CAROL}, 403)
+    check(r["error"]["code"] == "OPERATOR_NOT_HOLDER", "非持有人登记质押被拒，整笔退回")
+
+    # 7.4 含在押件的整包 ARMOR 过户 -> 409，原账照旧
+    r = call("POST", "/api/transfer",
+             {"root_eq_id": p_armor, "operator": ALICE, "to_address": BOB}, 409)
+    check(r["error"]["code"] == "PACKAGE_PLEDGED", "含在押件的 ARMOR 整包过户被拒（PACKAGE_PLEDGED）")
+    cur = call("GET", f"/api/equipment/{p_armor}")
+    check(cur["current_holder"] == ALICE and cur["package_pledged"] is True,
+          "被拒后 ARMOR 仍归 Alice，整包标记为在押")
+
+    # 7.5 装配/拆出照常：从 ARMOR 拆出 CORE（GEM 随 CORE 换包）
+    d_p = call("POST", "/api/assembly/detach",
+               {"eq_id": p_core, "operator": ALICE})
+    check(d_p["result"]["root_eq_id"] == p_core, "在押件 GEM 随 CORE 拆出，CORE 成为新根")
+    q_pl = call("GET", f"/api/pledges/{pledge_no}")
+    check(q_pl["pledge"]["current_root_eq_id"] == p_core,
+          "质押仍挂在 GEM 上，当前随 CORE 包")
+    check(q_pl["pledge"]["status"] == "ACTIVE", "拆包不解除质押")
+
+    # 7.6 换包后两包的过户结果：不含质押的 ARMOR 可过户，含质押的 CORE 被拒
+    tr_ok = call("POST", "/api/transfer",
+                 {"root_eq_id": p_armor, "operator": ALICE, "to_address": BOB})
+    check(tr_ok["result"]["holder"] == BOB, "不含在押件的 ARMOR 包过户成功，归 Bob")
+    r = call("POST", "/api/transfer",
+             {"root_eq_id": p_core, "operator": ALICE, "to_address": BOB}, 409)
+    check(r["error"]["code"] == "PACKAGE_PLEDGED",
+          "含在押件 GEM 的 CORE 包过户被拒（同一次装拆后两包结果不同）")
+
+    # 7.7 负例：非质权人解押
+    r = call("POST", "/api/pledge/release",
+             {"pledge_no": pledge_no, "operator": BOB}, 403)
+    check(r["error"]["code"] == "NOT_PLEDGEE", "非质权人 Bob 凭单号解押被拒")
+
+    # 7.8 质权人 Carol 凭单号解押 -> 之后 CORE 包可过户
+    rel = call("POST", "/api/pledge/release",
+               {"pledge_no": pledge_no, "operator": CAROL})
+    check(rel["result"]["status"] == "RELEASED" and rel["result"]["released_by"] == CAROL,
+          "质权人 Carol 凭单号解押成功")
+    r = call("POST", "/api/transfer",
+             {"root_eq_id": p_core, "operator": ALICE, "to_address": BOB})
+    check(r["result"]["holder"] == BOB, "解押后 CORE 整包过户成功，归 Bob")
+    cur = call("GET", f"/api/equipment/{p_core}")
+    check(cur["package_pledged"] is False and cur["current_holder"] == BOB,
+          "解押后 CORE 包不再标记在押，持有人 Bob")
+
+    # 7.9 历史流水可回溯质押与解押
+    tx_pl = call("GET", f"/api/transactions/{pl['txn_no']}")
+    tx_rel = call("GET", f"/api/transactions/{rel['txn_no']}")
+    check(tx_pl["transaction"]["type"] == "PLEDGE", "质押流水类型为 PLEDGE")
+    check(tx_rel["transaction"]["type"] == "RELEASE", "解押流水类型为 RELEASE")
+
+    # 8) 交割员核对：凭 GEM 装备号 + 四笔流水号查历史
     print("\n" + "=" * 78)
     print(f"交割核对表：装备 {gem} 在各笔入账后的装配链与持有人")
     print("=" * 78)

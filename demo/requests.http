@@ -166,3 +166,107 @@ GET {{baseUrl}}/api/equipment/EQ-ARMOR
 ### 23. 流水台账（倒序）与单笔详情
 GET {{baseUrl}}/api/transactions?limit=50
 GET {{baseUrl}}/api/transactions/TX-00000009
+
+# ============================================================================
+# 质押流程（建议在全新库上按本段顺序执行；单号为演示值，实际以响应为准）
+# 场景：新的组合 P-ARMOR -> P-CORE -> P-GEM，深层 P-GEM 质押给 Carol。
+# ============================================================================
+
+### 24. 合成质押演示用三件装备（TX-00000012..14）
+POST {{baseUrl}}/api/equipment/synthesize
+Content-Type: application/json
+
+{ "eq_id": "EQ-P-ARMOR", "name": "质押战甲", "initial_holder": "{{alice}}", "operator": "{{alice}}" }
+
+### 25. 合成 P-CORE（TX-00000013）
+POST {{baseUrl}}/api/equipment/synthesize
+Content-Type: application/json
+
+{ "eq_id": "EQ-P-CORE", "name": "质押核心", "initial_holder": "{{alice}}", "operator": "{{alice}}" }
+
+### 26. 合成 P-GEM（TX-00000014）
+POST {{baseUrl}}/api/equipment/synthesize
+Content-Type: application/json
+
+{ "eq_id": "EQ-P-GEM", "name": "质押宝石", "initial_holder": "{{alice}}", "operator": "{{alice}}" }
+
+### 27. 装配 P-CORE -> P-ARMOR，P-GEM -> P-CORE（TX-00000015..16）
+POST {{baseUrl}}/api/assembly/attach
+Content-Type: application/json
+
+{ "child_eq_id": "EQ-P-CORE", "parent_eq_id": "EQ-P-ARMOR", "operator": "{{alice}}" }
+
+### 28. 装配 P-GEM 进 P-CORE（TX-00000016）
+POST {{baseUrl}}/api/assembly/attach
+Content-Type: application/json
+
+{ "child_eq_id": "EQ-P-GEM", "parent_eq_id": "EQ-P-CORE", "operator": "{{alice}}" }
+
+### 29. 登记质押：深层 P-GEM 作担保，质权人 Carol -> 返回 pledge_no（TX-00000017 / PL-00000017）
+# 操作地址必须是登记时点持有人 Alice
+POST {{baseUrl}}/api/pledge
+Content-Type: application/json
+
+{ "eq_id": "EQ-P-GEM", "operator": "{{alice}}", "pledgee": "{{carol}}" }
+
+### 30. 负例：同一装备重复质押 -> 409 PLEDGE_EXISTS
+POST {{baseUrl}}/api/pledge
+Content-Type: application/json
+
+{ "eq_id": "EQ-P-GEM", "operator": "{{alice}}", "pledgee": "{{bob}}" }
+
+### 31. 负例：非持有人登记质押 -> 403 OPERATOR_NOT_HOLDER（整笔退回）
+POST {{baseUrl}}/api/pledge
+Content-Type: application/json
+
+{ "eq_id": "EQ-P-GEM", "operator": "{{bob}}", "pledgee": "{{carol}}" }
+
+### 32. 负例：含在押件的 P-ARMOR 整包过户 -> 409 PACKAGE_PLEDGED（原账照旧）
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-P-ARMOR", "operator": "{{alice}}", "to_address": "{{bob}}" }
+
+### 33. 装拆照常：从 P-ARMOR 拆出 P-CORE（P-GEM 随其换包，TX-00000018）
+POST {{baseUrl}}/api/assembly/detach
+Content-Type: application/json
+
+{ "eq_id": "EQ-P-CORE", "operator": "{{alice}}" }
+
+### 34. 换包后两包的过户结果：不含质押的 P-ARMOR 成功（TX-00000019）
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-P-ARMOR", "operator": "{{alice}}", "to_address": "{{bob}}" }
+
+### 35. 含在押 P-GEM 的 P-CORE 包仍被拒 -> 409 PACKAGE_PLEDGED
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-P-CORE", "operator": "{{alice}}", "to_address": "{{bob}}" }
+
+### 36. 负例：非质权人 Bob 凭单号解押 -> 403 NOT_PLEDGEE
+POST {{baseUrl}}/api/pledge/release
+Content-Type: application/json
+
+{ "pledge_no": "PL-00000017", "operator": "{{bob}}" }
+
+### 37. 质权人 Carol 凭单号解押（TX-00000020）
+POST {{baseUrl}}/api/pledge/release
+Content-Type: application/json
+
+{ "pledge_no": "PL-00000017", "operator": "{{carol}}" }
+
+### 38. 解押后 P-CORE 包过户成功（TX-00000021）
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-P-CORE", "operator": "{{alice}}", "to_address": "{{bob}}" }
+
+### 39. 质押单查询：按单号 / 列表（ACTIVE、RELEASED）
+GET {{baseUrl}}/api/pledges/PL-00000017
+GET {{baseUrl}}/api/pledges?status=ACTIVE
+GET {{baseUrl}}/api/pledges?status=RELEASED
+
+### 40. 查质押装备当前状态（含 pledge 与 package_pledged 字段）
+GET {{baseUrl}}/api/equipment/EQ-P-GEM

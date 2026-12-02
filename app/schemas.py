@@ -42,3 +42,19 @@ class TransferIn(BaseModel):
     operator: str = Field(..., pattern=_ADDR_PATTERN, description="过户操作地址，须为入账时点持有人")
     to_address: str = Field(..., min_length=1, max_length=128, pattern=_ADDR_PATTERN,
                             description="受让方地址")
+
+
+class PledgeIn(BaseModel):
+    eq_id: str = Field(..., pattern=_EQ_ID_PATTERN,
+                       description="作担保的装备号；该装备可位于整包内任意层级")
+    operator: str = Field(..., pattern=_ADDR_PATTERN,
+                          description="操作地址；必须是登记时点的持有人")
+    pledgee: str = Field(..., min_length=1, max_length=128, pattern=_ADDR_PATTERN,
+                         description="质权人地址；只有该地址能凭质押单号解押")
+
+
+class ReleaseIn(BaseModel):
+    pledge_no: str = Field(..., min_length=1, max_length=32, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,31}$",
+                           description="质押单号，如 PL-00000012")
+    operator: str = Field(..., pattern=_ADDR_PATTERN,
+                          description="操作地址；必须是该质权人在单上登记的地址")

@@ -6,6 +6,12 @@
 > 并保证：装配不成环、只有最外层能过户、子件随包换主、拆出件及其下属归拆出前持有人、
 > 操作地址按入账时点持有人核验（无效请求整笔退回）、重启后旧账可查、
 > **整包过户写入量与包内件数无关、查旧账无须从头重放**。
+>
+> 另支持**装备质押**：持有人（操作地址须为入账时点持有人）可把任意层级的装备质押给质权人并取得
+> **质押单号**；每件装备至多一笔未解除质押；装配/拆出后质押**跟着装备走**；
+> 整包过户时只要最外层或任一子件仍在质押即整笔退回、原账照旧；只有单上登记的质权人能凭单号解押；
+> **过户查质押只按根装备单行主键查一次，不逐件扫包、不遍历全账质押单**；
+> **装拆新增写入量不随未质押下属件数增长**；重启后仍按原单办理。
 
 ---
 
@@ -24,6 +30,14 @@
 | 重启后也能查 | SQLite 文件 + Docker 命名卷 `nft-ledger-data:/data` | 测试 `test_persistence_survives_restart` 与独立进程重启验证均通过 |
 | 整包过户写入量与件数无关 | `transfer` 只 `INSERT` 一条 `root_ownership` + 一条流水 | 不遍历、不更新任何子件；测试断言过户前后 `assembly_edges` 行数不变、归属版本仅 +1 |
 | 查旧账无须从头重放 | 版本化边（`attached_seq/detached_seq`）+ 归属版本表 + 索引 | 历史还原只沿目标装备自己的父链逐跳做索引查询；`EXPLAIN QUERY PLAN` 确认走索引 |
+| 质押登记：装备号 + 操作地址 + 质权人 → 质押单号 | `POST /api/pledge`（`service.pledge`）、`pledges` 表 | 装备可位于整包任意层级；操作地址须为登记时点持有人；单号 `PL-<登记 seq>` |
+| 每件装备至多一笔未解除质押 | 部分唯一索引 `ux_pledge_active_eq` + `PLEDGE_EXISTS(409)` | 数据库层与业务层双重保证 |
+| 装配/拆出照常办理，质押跟着装备走 | `attach`/`detach` + `pledges.eq_id` 绑定装备而非根包 | 装拆不阻断；单号始终指向该装备，根包由当前父链动态推导 |
+| 整包过户：最外层或任一子件在押即退回、原账照旧 | `transfer` 中的 `PACKAGE_PLEDGED(409)` | 抛错 → ROLLBACK，流水/归属/边/计数全部不变 |
+| 过户核查质押不得逐件扫包或遍历全账质押单 | `pledge_counts` 每节点子树在押数，按根装备主键单行查询 | O(1)：一次主键点查；不读 `pledges`、不做无界成员查询（测试用 SQL 追踪断言） |
+| 装拆新增写入量不随未质押下属件数增长 | `_adjust_ancestor_counts`：`delta==0` 直接返回 | 未质押子树 delta=0 → 计数零写入；携带质押时只沿祖先链更新 O(链深) |
+| 只有单上登记的质权人能凭单号解押 | `POST /api/pledge/release` + `NOT_PLEDGEE(403)` | 与当前持有人无关；重复解押 `PLEDGE_ALREADY_RELEASED(409)` |
+| 重启后仍按原单办理 | `pledges` 持久化 + `pledge_counts` 持久化；旧库自动迁移 | 测试 `test_pledge_survives_restart`；旧 4 类型 CHECK 的库启动时原地升级 |
 | Docker Compose 启动 + 演示请求 | `Dockerfile`、`docker-compose.yml`、`demo.sh`、`scripts/demo.py`、`demo/requests.http` | 一条 `docker compose up --build` 起服务，`bash demo.sh` 跑完整故事并自动断言 |
 
 ---
@@ -46,7 +60,24 @@
 
 子件**没有**独立持有人字段：它属于所在根包，历史时点的持有人由“当时的根 + 根归属版本”推导。
 
-### 2.2 历史时点如何还原（不重放）
+### 2.2 质押模型（pledges + pledge_counts）
+
+- **`pledges`**：一笔质押一行。`pledge_no`（主键，`PL-<登记 seq>`）、`eq_id`（**绑定装备，不绑根包**）、
+  `pledgor`（登记时持有人）、`pledgee`（质权人，唯一可解押人）、`registered_seq/txn_no`、
+  `released_seq/txn_no/released_by`（未解除时均为 NULL）。
+  部分唯一索引保证同一装备至多一笔 `released_seq IS NULL` 的单。
+- **`pledge_counts`**：每件装备一行 `subtree_active_count` = 以它为根的**当前子树**内未解除质押数。
+  - 登记：装备及其当前所有祖先 +1；解押：-1。只沿父链，O(链深)。
+  - 装配：`child` 子树并入 `parent` 包，把 `child` 的计数加到 `parent` 及其祖先；
+    拆出：反向减去。`delta == 0`（子树无质押）时**一条计数写入都不发生**。
+  - 过户前：按根装备 `eq_id` 主键点查一行，`> 0` 即整包含在押件 → 退回。
+    无需枚举包成员，也无需查 `pledges` 全表。
+  - 该表是**纯派生状态**，可由 `pledges` + 当前有效边完整重建；升级/恢复时按需重建。
+
+“质押跟着装备走”由此自然成立：单绑定 `eq_id` 而非根包，装拆只改父链，
+质押单与计数在不被装拆触碰的下属件上保持原样。
+
+### 2.3 历史时点如何还原（不重放）
 
 对流水 `TX-…`（内部 seq = S）之后的状态：
 
@@ -57,7 +88,7 @@
 
 整条路径是 O(链深) 次索引查询，与流水总量、包内总件数无关。
 
-### 2.3 一笔典型业务时间线（演示数据）
+### 2.4 一笔典型业务时间线（演示数据）
 
 | 流水 | 操作 | 结果 |
 | --- | --- | --- |
@@ -92,18 +123,24 @@
 | POST | `/api/equipment/synthesize` | 合成登记：`{eq_id,name,initial_holder,operator}`（operator 须等于期初持有人） |
 | POST | `/api/assembly/attach` | 装配：`{child_eq_id,parent_eq_id,operator}` |
 | POST | `/api/assembly/detach` | 拆出：`{eq_id,operator}` |
-| POST | `/api/transfer` | 整包过户：`{root_eq_id,operator,to_address}` |
+| POST | `/api/transfer` | 整包过户：`{root_eq_id,operator,to_address}`；整包含在押件时 409 退回 |
+| POST | `/api/pledge` | **质押登记**：`{eq_id,operator,pledgee}` → `pledge_no`；operator 须为登记时点持有人 |
+| POST | `/api/pledge/release` | **解押**：`{pledge_no,operator}`；operator 须为单上质权人 |
+| GET | `/api/pledges?status=&limit=&offset=` | 质押单列表（可按 `ACTIVE`/`RELEASED` 过滤） |
+| GET | `/api/pledges/{pledge_no}` | 凭质押单号查详情（含当前根包与持有人） |
 | GET | `/api/query/chain?equipment_id=&txn_no=` | **历史装配链与持有人核对** |
-| GET | `/api/equipment/{eq_id}` | 装备当前根包/持有人/当前链 |
+| GET | `/api/equipment/{eq_id}` | 装备当前根包/持有人/当前链 + 质押状态 |
 | GET | `/api/equipment?limit=&offset=` | 装备台账 |
 | GET | `/api/transactions?limit=&offset=` | 流水列表（倒序） |
 | GET | `/api/transactions/{txn_no}` | 单笔流水详情 |
 | GET | `/docs` | Swagger 交互文档 |
 
-常见错误码：`EQUIPMENT_NOT_FOUND(404)`、`TXN_NOT_FOUND(404)`、`EQUIPMENT_NOT_YET_BOOKED(409)`、
-`EQUIPMENT_EXISTS(409)`、`CHILD_NOT_OUTERMOST(409)`、`NOT_ASSEMBLED(409)`、`NOT_OUTERMOST(409)`、
-`HOLDER_MISMATCH(403)`、`OPERATOR_NOT_HOLDER(403)`、`CYCLE_DETECTED(400)`、`SELF_ASSEMBLY(400)`、
-`INVALID_ADDRESS/INVALID_REQUEST(422)`、`DB_BUSY(503)`。
+常见错误码：`EQUIPMENT_NOT_FOUND(404)`、`TXN_NOT_FOUND(404)`、`PLEDGE_NOT_FOUND(404)`、
+`EQUIPMENT_NOT_YET_BOOKED(409)`、`EQUIPMENT_EXISTS(409)`、`CHILD_NOT_OUTERMOST(409)`、
+`NOT_ASSEMBLED(409)`、`NOT_OUTERMOST(409)`、`PLEDGE_EXISTS(409)`、`PLEDGE_ALREADY_RELEASED(409)`、
+`PACKAGE_PLEDGED(409)`、`HOLDER_MISMATCH(403)`、`OPERATOR_NOT_HOLDER(403)`、`NOT_PLEDGEE(403)`、
+`CYCLE_DETECTED(400)`、`SELF_ASSEMBLY(400)`、`INVALID_ADDRESS/INVALID_REQUEST/INVALID_STATUS(422)`、
+`DB_BUSY(503)`。
 
 历史核对响应节选（`GET /api/query/chain?equipment_id=EQ-GEM&txn_no=TX-00000009`）：
 
@@ -172,13 +209,51 @@ python -m pytest tests/ -q
 ## 5. 演示请求
 
 - **`demo.sh` → `scripts/demo.py`**：纯 Python 标准库的端到端脚本，自动等待健康检查，
-  按第 2.3 节时间线发请求，打印每个请求/响应，并对链结构、持有人、负例错误码做断言；
-  装备号带时间戳批次后缀，可对同一服务反复运行；退出码 0 = 全部通过。
-- **`demo/requests.http`**：23 段可手工发送的 HTTP 请求（含全部负例与 4 个交割核对查询）。
+  按第 2.4 节时间线发请求，打印每个请求/响应，并对链结构、持有人、负例错误码做断言；
+  额外走一遍质押故事（深层 GEM 质押 → 随 CORE 换包 → 两包过户结果不同 → 非质权人解押被拒 →
+  质权人解押 → 解押后过户）；装备号带时间戳批次后缀，可对同一服务反复运行；退出码 0 = 全部通过。
+- **`demo/requests.http`**：可手工发送的 HTTP 请求（含装配/过户/质押全流程、全部负例与交割核对查询）。
 - 手工核对示例：
 
 ```bash
 curl -s "http://127.0.0.1:8000/api/query/chain?equipment_id=EQ-GEM&txn_no=TX-00000011" | python3 -m json.tool
+curl -s "http://127.0.0.1:8000/api/pledges/PL-00000012" | python3 -m json.tool
+```
+
+### 5.1 质押相关请求示例
+
+```bash
+# 1) 登记质押：GEM 作担保，操作地址 Alice 须为持有人，质权人 Carol -> 返回 pledge_no
+curl -s -X POST http://127.0.0.1:8000/api/pledge -H 'Content-Type: application/json' -d '{
+  "eq_id": "EQ-GEM", "operator": "alice", "pledgee": "carol"
+}'
+# => {"ok":true,"txn_no":"TX-00000012","pledge_no":"PL-00000012","result":{...,"status":"ACTIVE"}}
+
+# 2) 此时整包 ARMOR 内含在押 GEM，过户被整笔退回、原账不变
+curl -s -X POST http://127.0.0.1:8000/api/transfer -H 'Content-Type: application/json' -d '{
+  "root_eq_id": "EQ-ARMOR", "operator": "alice", "to_address": "bob"
+}'
+# => 409 {"error":{"code":"PACKAGE_PLEDGED", ...}}
+
+# 3) 装拆照常：把 CORE（含 GEM）拆出后，GEM 的质押随 CORE 走；旧包可过户、新包仍被拒
+curl -s -X POST http://127.0.0.1:8000/api/assembly/detach -H 'Content-Type: application/json' -d '{
+  "eq_id": "EQ-CORE", "operator": "alice"
+}'
+curl -s -X POST http://127.0.0.1:8000/api/transfer -H 'Content-Type: application/json' -d '{
+  "root_eq_id": "EQ-ARMOR", "operator": "alice", "to_address": "bob"     # 200 成功
+}'
+curl -s -X POST http://127.0.0.1:8000/api/transfer -H 'Content-Type: application/json' -d '{
+  "root_eq_id": "EQ-CORE", "operator": "alice", "to_address": "bob"      # 409 PACKAGE_PLEDGED
+}'
+
+# 4) 只有质权人 Carol 能凭单号解押（Bob 解押 -> 403 NOT_PLEDGEE）
+curl -s -X POST http://127.0.0.1:8000/api/pledge/release -H 'Content-Type: application/json' -d '{
+  "pledge_no": "PL-00000012", "operator": "carol"                         # 200 RELEASED
+}'
+# 5) 解押后 CORE 包可正常过户
+curl -s -X POST http://127.0.0.1:8000/api/transfer -H 'Content-Type: application/json' -d '{
+  "root_eq_id": "EQ-CORE", "operator": "alice", "to_address": "bob"       # 200 成功
+}'
 ```
 
 ---
@@ -190,27 +265,33 @@ curl -s "http://127.0.0.1:8000/api/query/chain?equipment_id=EQ-GEM&txn_no=TX-000
 > 并用与容器内完全相同的 `uvicorn app.main:app` ASGI 入口做了等价的真实 HTTP 实测。
 > Docker 路径在有 Docker 的机器上按第 4.1 节执行即可。
 
-1. **单元/接口测试：`13 passed`**（`pytest tests/ -q`，约 2.5s），覆盖：
-   - 合成与期初持有人/流水落账、重复装备 409；
-   - 完整生命周期：三层装配链、重复装配 409、成环 400、跨持有人 403、冒名过户 403、
-     子件直接过户 409、旧持有人地址被拒、拆出语义、拆出后旧包成员、两次历史时点核对、
-     失败请求后流水总数恰为 11；
-   - 无效操作整笔回滚（健康计数前后完全一致、装备持有人不变、失败合成不留装备）；
-   - **过户写入量常数**：7 件/6 边的包过户后 `transactions +1、ownership_versions +1、assembly_edges 不变`；
-   - 20 次来回过户的长台账中查最早/中间/最新流水均正确（版本定位）；
-   - 拆出后重新装配的边版本区间与历史还原；
-   - 错误码（流水不存在、装备不存在、装备早于流水）、422 统一格式、地址大小写归一；
-   - **重启持久化**：同一 SQLite 文件上用第二个 `create_app()` + TestClient 新实例查询并继续操作。
-2. **真实 uvicorn + HTTP 端到端：`DEMO RESULT: PASS —— 全部 51 项断言通过`**
-   （两轮：开发中服务一轮、最终代码全新库一轮，首轮启动时各表计数为 0）。
-   四个交割核对时点实测持有人依次为 `Alice → Bob → Bob → Carol`，链结构与设计完全一致。
-3. **独立进程重启验证：`RESTART VERIFY: PASS`（10 项检查全部通过）**：
-   用全新 uvicorn 子进程打开演示遗留的同一 `/tmp/nft-live/nft.db`（端口 8001），
-   新进程 `/health` 即见 5 装备 / 11 流水 / 3 边 / 8 归属版本（2 项计数检查），
-   四个历史时点查询的链与持有人各 2 项断言（共 8 项）全部正确。
+1. **单元/接口测试：`30 passed`**（`pytest tests/ -q`，约 6.8s），在原有 13 项之外新增 17 项质押测试：
+   - 质押登记返回 `PL-…` 单号、记录出质人/质权人/登记流水，可按单号与列表查询；
+   - 操作地址必须为**登记时点持有人**（非持有人 403、过户后旧持有人 403，均不落流水）；
+   - 每件装备仅一笔未解除质押（第二笔 409，解押后可再押）；
+   - **质押随装备走**：先押后装、装后拆，单上的根包随之变化（`current_root_eq_id` 从 ARMOR→CORE）；
+   - **装拆不被质押阻断**；装拆后两包的过户结果不同（旧包 200、含在押件的新包 409）；
+   - 整包在押（最外层自身或任一子件）过户被 409 `PACKAGE_PLEDGED`，且健康计数前后完全一致；
+   - **解押权限**：只有单上质权人能解押，出质人/旁人/陌生地址均 403 `NOT_PLEDGEE`，重复解押 409；
+   - **写入量与件数无关**：单件包装入 vs 40 件未质押子树的包装入，数据写入语句数相同；
+     未质押子树的装拆对 `pledge_counts` 零更新；携带质押的包装入只更新祖先链（本例 1 行）；
+   - **过户质押核查**：SQL 追踪确认仅 1 次 `pledge_counts` 主键点查，**不读 `pledges` 表**、
+     无按 parent 的无界成员查询；`EXPLAIN QUERY PLAN` 走主键索引、无 `SCAN`；
+   - **重启持久化**：新应用实例打开同一文件后单仍在、仍拒绝过户、质权人仍可解押、解押后可过户；
+   - **旧库迁移**：手工建旧版 4 类型 CHECK 的库，启动后历史流水/装备原样保留，可继续质押并正确续号。
+   - 另有一次性随机不变量校验（600 次随机 attach/detach/pledge/release，168+155+96+92 次成功操作）：
+     每步后把 `pledge_counts` 与“按 `pledges` + 当前父链重算”的结果逐件比对，全部一致。
+2. **真实 uvicorn + HTTP 端到端：`DEMO RESULT: PASS —— 全部 89 项断言通过`**
+   （全新库启动时各表计数为 0；含 11 项质押断言与原有装配/过户/历史核对断言）。
+   四个交割核对时点实测持有人依次为 `Alice → Bob → Bob → Carol`；
+   质押故事中同一装拆后两包过户结果为“旧包成功 / 在押包 409”，解押后成功。
+3. **独立进程重启验证**：停掉 uvicorn 后用**同一 SQLite 文件**起新进程，
+   `/health` 即见 8 装备 / 21 流水 / 5 边 / 14 归属版本 / 1 质押单 / 0 在押，
+   `GET /api/pledges` 返回该单（`RELEASED`，解押人 Carol，当前根 CORE）——重启后按原单可查、可办。
 4. **查询计划**（`EXPLAIN QUERY PLAN`）：
    - 持有人版本定位：`SEARCH root_ownership USING INDEX ix_ownership_root_since`；
    - 历史边还原：`SEARCH assembly_edges USING INDEX ix_edge_child_time`；
+   - 质押计数点查：`SEARCH pledge_counts USING INDEX sqlite_autoindex_pledge_counts_1 (eq_id=?)`；
    - 流水号：走 `transactions` 的唯一索引。
 5. **静态检查**：`python -m compileall app scripts tests` 全部通过；`docker-compose.yml` YAML 解析通过。
 
@@ -223,16 +304,17 @@ app/
   __init__.py        包信息
   config.py          NFT_DB_PATH / NFT_HOST / NFT_PORT 环境配置
   errors.py          DomainError（状态码 + 错误码 + 消息）
-  db.py              SQLite 连接、WAL、建表与索引（幂等 init_db）
-  schemas.py         Pydantic 请求模型与字段约束
-  service.py         全部领域规则、事务边界、历史链还原（约 700 行，含注释）
+  db.py              SQLite 连接、WAL、建表与索引（幂等 init_db、旧库迁移、计数播种）
+  schemas.py         Pydantic 请求模型与字段约束（含 PledgeIn / ReleaseIn）
+  service.py         全部领域规则、事务边界、历史链还原、质押与计数维护
   main.py            FastAPI 工厂、路由、统一错误处理、 lifespan 建表
 tests/
   conftest.py        隔离临时库配置
-  test_api.py        13 个 pytest 用例（416 行）
-scripts/demo.py      标准库端到端演示 + 51 项断言
+  test_api.py        13 个原有 pytest 用例（装配/过户/历史/重启）
+  test_pledge.py     17 个质押用例（规则/随包/拦截/写入量/重启/旧库迁移）
+scripts/demo.py      标准库端到端演示 + 89 项断言（含质押故事）
 demo.sh              演示入口包装
-demo/requests.http   23 段 REST Client 请求
+demo/requests.http   可手工发送的 REST Client 请求
 Dockerfile           python:3.12-slim + uvicorn + 健康检查
 docker-compose.yml   服务 + 命名卷持久化 + 端口/环境变量
 requirements.txt      运行依赖（fastapi / uvicorn / pydantic）
@@ -257,3 +339,10 @@ README.md            本文档
 5. **无认证/鉴权/操作审计登录**，API 假定运行在受信任的本地或内网；未提供前端页面
    （可用 `/docs`、`demo/requests.http` 或 `demo.sh` 操作）。
 6. 历史查询返回目标装备的根→目标链与当时根包完整成员平铺；超大规模包的成员列表可再加分页/懒加载。
+7. **质押计数是派生状态**：`pledge_counts` 由 `pledges` + 当前有效边推导。所有写路径在同一
+   `BEGIN IMMEDIATE` 事务内原子维护，正常流程不会漂移；若历史数据被外部直接改动，可按下式重建：
+   `UPDATE pledge_counts SET subtree_active_count = 0;` 然后对每笔未解除质押沿父链 +1。
+   本次未内置重建脚本（正常 API 操作无需它）。
+8. **质押不支持部分解押/变更质权人**：一笔质押单与一件装备一一对应，解押需质权人整单解除；
+   如需部分担保或转让质权，可在 `pledges` 上扩展版本（当前范围未包含）。
+9. **质押单号与登记流水 seq 同源**（`PL-<seq>`），不单独维护计数器；单号只增不复用。

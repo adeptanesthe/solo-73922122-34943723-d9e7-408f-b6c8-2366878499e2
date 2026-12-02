@@ -23,7 +23,7 @@ from typing import Any, Iterator
 from .config import db_path
 from .db import connect
 from .errors import DomainError
-from .schemas import AttachIn, DetachIn, SynthesizeIn, TransferIn
+from .schemas import AttachIn, DetachIn, PledgeIn, ReleaseIn, SynthesizeIn, TransferIn
 
 # ---------------------------------------------------------------- 基础工具
 
@@ -37,6 +37,11 @@ def now_iso() -> str:
 def txn_no_of(seq: int) -> str:
     """业务流水号：与内部序号一一对应，零填充便于阅读与排序。"""
     return f"TX-{seq:08d}"
+
+
+def pledge_no_of(seq: int) -> str:
+    """质押单号：与登记流水的内部序号一一对应，零填充。"""
+    return f"PL-{seq:08d}"
 
 
 def norm_address(value: str, field: str = "address") -> str:
@@ -164,6 +169,78 @@ def owner_at(conn: sqlite3.Connection, root_eq_id: str, seq: int) -> str | None:
         (root_eq_id, seq),
     ).fetchone()
     return row["owner"] if row is not None else None
+
+
+# ---------------------------------------------------------------- 质押状态
+
+def active_pledge(conn: sqlite3.Connection, eq_id: str) -> sqlite3.Row | None:
+    """该装备当前未解除的质押单（部分唯一索引保证至多一笔）。"""
+    return conn.execute(
+        "SELECT * FROM pledges WHERE eq_id = ? AND released_seq IS NULL",
+        (eq_id,),
+    ).fetchone()
+
+
+def get_pledge(conn: sqlite3.Connection, pledge_no: str) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM pledges WHERE pledge_no = ?", (pledge_no,)).fetchone()
+    if row is None:
+        raise DomainError(404, "PLEDGE_NOT_FOUND", f"质押单号不存在：{pledge_no}")
+    return row
+
+
+def subtree_pledge_count(conn: sqlite3.Connection, root_eq_id: str) -> int:
+    """当前以 root_eq_id 为根的整包内未解除质押数（单行主键查询，O(1)）。"""
+    row = conn.execute(
+        "SELECT subtree_active_count AS c FROM pledge_counts WHERE eq_id = ?",
+        (root_eq_id,),
+    ).fetchone()
+    return int(row["c"]) if row is not None else 0
+
+
+def _adjust_ancestor_counts(conn: sqlite3.Connection, eq_id: str, delta: int) -> None:
+    """把 eq_id 自身及其所有当前祖先的子树质押计数各调整 delta。
+
+    只沿该装备自己的父链逐跳到根（O(链深)），不遍历包内其他分支。
+    delta == 0 时直接返回，因此未质押装备的装拆不产生任何计数行写入。
+    """
+    if delta == 0:
+        return
+    cur = eq_id
+    seen: set[str] = set()
+    while True:
+        if cur in seen:
+            raise DomainError(500, "ASSEMBLY_GRAPH_CORRUPT", f"当前装配关系出现环，经过装备 {cur}")
+        seen.add(cur)
+        conn.execute(
+            "UPDATE pledge_counts SET subtree_active_count = subtree_active_count + ? WHERE eq_id = ?",
+            (delta, cur),
+        )
+        edge = active_edge(conn, cur)
+        if edge is None:
+            return
+        cur = edge["parent_eq_id"]
+
+
+def pledge_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    """质押单对外视图：附带该装备当前所在根包与持有人。"""
+    eq_id = row["eq_id"]
+    root = current_root(conn, eq_id)
+    holder = current_owner(conn, root)
+    return {
+        "pledge_no": row["pledge_no"],
+        "eq_id": eq_id,
+        "pledgor": row["pledgor"],
+        "pledgee": row["pledgee"],
+        "status": "RELEASED" if row["released_seq"] is not None else "ACTIVE",
+        "registered_txn_no": row["registered_txn_no"],
+        "registered_seq": row["registered_seq"],
+        "released_txn_no": row["released_txn_no"],
+        "released_seq": row["released_seq"],
+        "released_by": row["released_by"],
+        "current_root_eq_id": root,
+        "current_holder": holder,
+        "created_at": row["created_at"],
+    }
 
 
 def chain_at(conn: sqlite3.Connection, eq_id: str, seq: int) -> tuple[list[dict[str, Any]], str, str]:
@@ -306,6 +383,11 @@ def synthesize(body: SynthesizeIn) -> dict[str, Any]:
                VALUES (?, ?, ?, ?, ?)""",
             (eq_id, holder, seq, txn_no, now),
         )
+        # 子树质押计数从 0 开始（每件装备一行）。
+        conn.execute(
+            "INSERT INTO pledge_counts(eq_id, subtree_active_count) VALUES (?, 0)",
+            (eq_id,),
+        )
 
         view = {
             "equipment_id": eq_id,
@@ -423,6 +505,9 @@ def attach(body: AttachIn) -> dict[str, Any]:
                VALUES (?, ?, ?, ?, ?)""",
             (child_id, parent_id, seq, txn_no, now),
         )
+        # 质押随装备走：child 子树整体并入 parent 所在包，只把 child 子树内的
+        # 质押数加到 parent 及其祖先；child 子树无质押时 delta=0，零计数写入。
+        _adjust_ancestor_counts(conn, parent_id, subtree_pledge_count(conn, child_id))
         payload = {"child_eq_id": child_id, "parent_eq_id": parent_id}
         view = chain_view(conn, child_id, seq)
         append_txn(
@@ -476,6 +561,8 @@ def detach(body: DetachIn) -> dict[str, Any]:
             "UPDATE assembly_edges SET detached_seq = ?, detached_txn_no = ? WHERE id = ?",
             (seq, txn_no, edge["id"]),
         )
+        # 质押随装备走：child 子树整体离开旧包，把它携带的质押数从旧祖先链减去。
+        _adjust_ancestor_counts(conn, parent_id, -subtree_pledge_count(conn, eq_id))
         # 新根 eq_id 的首条归属版本：持有人 = 拆出前持有人（写入量 O(1)，与下属件数无关）。
         conn.execute(
             """INSERT INTO root_ownership(root_eq_id, owner, since_seq, txn_no, created_at)
@@ -545,6 +632,18 @@ def transfer(body: TransferIn) -> dict[str, Any]:
                 "未写入任何流水或归属",
             )
 
+        # 整包过户核查质押：只按根装备主键读一行当前子树质押计数（O(1)），
+        # 不逐件扫包、不遍历全账质押单。根装备自身或任一子件在押即整笔退回。
+        pledged = subtree_pledge_count(conn, root_id)
+        if pledged > 0:
+            raise DomainError(
+                409,
+                "PACKAGE_PLEDGED",
+                f"整包 {root_id} 内仍有 {pledged} 件装备处于质押未解除状态，本笔过户已退回，原账不变；"
+                "请先由质权人凭质押单号解押后再过户",
+                {"root_eq_id": root_id, "active_pledges": pledged},
+            )
+
         # 唯一的状态写入：根装备新增一条持有人版本。不遍历、不更新包内任何子件。
         conn.execute(
             """INSERT INTO root_ownership(root_eq_id, owner, since_seq, txn_no, created_at)
@@ -571,6 +670,138 @@ def transfer(body: TransferIn) -> dict[str, Any]:
         "seq": seq,
         "type": "TRANSFER",
         "message": f"整包 {root_id} 已过户：{holder} -> {to_holder}（子件随包换主）",
+        "result": view,
+    }
+
+
+def pledge(body: PledgeIn) -> dict[str, Any]:
+    """登记质押：装备可位于整包任意层级；操作地址须为登记时点持有人。
+
+    质押单绑定装备号而非根包，因此之后装配/拆出时质押跟着装备走。
+    """
+    operator = norm_address(body.operator, "operator")
+    pledgee = norm_address(body.pledgee, "pledgee")
+    eq_id = body.eq_id.strip()
+
+    with writing_conn() as conn:
+        now = now_iso()
+        seq = next_seq(conn)
+        txn_no = txn_no_of(seq)
+        pledge_no = pledge_no_of(seq)
+
+        get_equipment(conn, eq_id)
+
+        root_id = current_root(conn, eq_id)
+        holder = current_owner(conn, root_id)
+        if operator != holder:
+            raise DomainError(
+                403,
+                "OPERATOR_NOT_HOLDER",
+                f"操作地址 {operator} 与登记时点持有人 {holder} 不符；无效请求整笔退回",
+            )
+
+        existing = active_pledge(conn, eq_id)
+        if existing is not None:
+            raise DomainError(
+                409,
+                "PLEDGE_EXISTS",
+                f"{eq_id} 已有一笔未解除质押 {existing['pledge_no']}；每件装备只能有一笔未解除的质押",
+                {"active_pledge_no": existing["pledge_no"]},
+            )
+
+        conn.execute(
+            """INSERT INTO pledges(
+                   pledge_no, eq_id, pledgor, pledgee, registered_seq, registered_txn_no, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (pledge_no, eq_id, holder, pledgee, seq, txn_no, now),
+        )
+        # 该装备及其所有当前祖先的子树质押数 +1（O(链深)，与包内件数无关）。
+        _adjust_ancestor_counts(conn, eq_id, +1)
+
+        payload = {"eq_id": eq_id, "pledgee": pledgee, "pledgor": holder}
+        row = get_pledge(conn, pledge_no)
+        view = pledge_view(conn, row)
+        append_txn(
+            conn,
+            seq=seq,
+            txn_no=txn_no,
+            txn_type="PLEDGE",
+            operator=operator,
+            payload=payload,
+            result={
+                "pledge_no": pledge_no,
+                "eq_id": eq_id,
+                "pledgee": pledgee,
+                "root_eq_id": root_id,
+            },
+            now=now,
+        )
+
+    return {
+        "ok": True,
+        "txn_no": txn_no,
+        "seq": seq,
+        "type": "PLEDGE",
+        "pledge_no": pledge_no,
+        "message": f"装备 {eq_id} 已质押给 {pledgee}，质押单号 {pledge_no}",
+        "result": view,
+    }
+
+
+def release(body: ReleaseIn) -> dict[str, Any]:
+    """解押：只有质押单上登记的质权人本人能凭单号解除。"""
+    operator = norm_address(body.operator, "operator")
+    pledge_no = body.pledge_no.strip()
+
+    with writing_conn() as conn:
+        now = now_iso()
+        seq = next_seq(conn)
+        txn_no = txn_no_of(seq)
+
+        row = get_pledge(conn, pledge_no)
+        if row["released_seq"] is not None:
+            raise DomainError(
+                409,
+                "PLEDGE_ALREADY_RELEASED",
+                f"质押单 {pledge_no} 已于流水 {row['released_txn_no']} 解除，不能重复解押",
+            )
+        if operator != row["pledgee"]:
+            raise DomainError(
+                403,
+                "NOT_PLEDGEE",
+                f"操作地址 {operator} 不是质押单 {pledge_no} 上登记的质权人 {row['pledgee']}；"
+                "只有质权人能凭单号解押",
+            )
+
+        eq_id = row["eq_id"]
+        conn.execute(
+            "UPDATE pledges SET released_seq = ?, released_txn_no = ?, released_by = ? "
+            "WHERE pledge_no = ?",
+            (seq, txn_no, operator, pledge_no),
+        )
+        # 该装备及其所有当前祖先的子树质押数 -1（O(链深)）。
+        _adjust_ancestor_counts(conn, eq_id, -1)
+
+        payload = {"pledge_no": pledge_no, "eq_id": eq_id, "operator": operator}
+        view = pledge_view(conn, get_pledge(conn, pledge_no))
+        append_txn(
+            conn,
+            seq=seq,
+            txn_no=txn_no,
+            txn_type="RELEASE",
+            operator=operator,
+            payload=payload,
+            result={"pledge_no": pledge_no, "eq_id": eq_id, "status": "RELEASED"},
+            now=now,
+        )
+
+    return {
+        "ok": True,
+        "txn_no": txn_no,
+        "seq": seq,
+        "type": "RELEASE",
+        "pledge_no": pledge_no,
+        "message": f"质押单 {pledge_no}（装备 {view['eq_id']}）已由质权人 {operator} 解除",
         "result": view,
     }
 
@@ -615,7 +846,7 @@ def query_chain(equipment_id: str, txn_no: str) -> dict[str, Any]:
 
 
 def get_equipment_current(eq_id: str) -> dict[str, Any]:
-    """装备当前状态：所在根、当前持有人、当前装配链与整包成员。"""
+    """装备当前状态：所在根、当前持有人、当前装配链与整包成员，附质押信息。"""
     eq_id = eq_id.strip()
     conn = connect()
     try:
@@ -626,13 +857,54 @@ def get_equipment_current(eq_id: str) -> dict[str, Any]:
             conn.execute("SELECT COALESCE(MAX(seq), 0) AS s FROM transactions").fetchone()["s"]
         )
         view = chain_view(conn, eq_id, latest_seq)
+        own = active_pledge(conn, eq_id)
+        package_active = subtree_pledge_count(conn, root)
         return {
             "ok": True,
             "equipment": dict(eq),
             "current_root_eq_id": root,
             "current_holder": holder,
+            "pledge": pledge_view(conn, own) if own is not None else None,
+            "package_active_pledges": package_active,
+            "package_pledged": package_active > 0,
             "result": view,
         }
+    finally:
+        conn.close()
+
+
+def get_pledge_by_no(pledge_no: str) -> dict[str, Any]:
+    pledge_no = pledge_no.strip()
+    conn = connect()
+    try:
+        row = get_pledge(conn, pledge_no)
+        return {"ok": True, "pledge": pledge_view(conn, row)}
+    finally:
+        conn.close()
+
+
+def list_pledges(limit: int = 50, offset: int = 0, status: str | None = None) -> dict[str, Any]:
+    """质押单列表，可按状态过滤（ACTIVE / RELEASED）。"""
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
+    where = ""
+    params: list[Any] = []
+    if status is not None:
+        s = status.strip().upper()
+        if s not in ("ACTIVE", "RELEASED"):
+            raise DomainError(422, "INVALID_STATUS", "status 只能是 ACTIVE 或 RELEASED")
+        where = " WHERE released_seq IS NULL" if s == "ACTIVE" else " WHERE released_seq IS NOT NULL"
+    conn = connect()
+    try:
+        total = int(
+            conn.execute(f"SELECT COUNT(*) AS c FROM pledges{where}", params).fetchone()["c"]
+        )
+        rows = conn.execute(
+            f"SELECT * FROM pledges{where} ORDER BY registered_seq DESC LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
+        items = [pledge_view(conn, r) for r in rows]
+        return {"ok": True, "total": total, "limit": limit, "offset": offset, "items": items}
     finally:
         conn.close()
 
@@ -702,6 +974,10 @@ def health() -> dict[str, Any]:
                 "assembly_edges": int(conn.execute("SELECT COUNT(*) AS c FROM assembly_edges").fetchone()["c"]),
                 "ownership_versions": int(
                     conn.execute("SELECT COUNT(*) AS c FROM root_ownership").fetchone()["c"]
+                ),
+                "pledges": int(conn.execute("SELECT COUNT(*) AS c FROM pledges").fetchone()["c"]),
+                "active_pledges": int(
+                    conn.execute("SELECT COUNT(*) AS c FROM pledges WHERE released_seq IS NULL").fetchone()["c"]
                 ),
             },
         }
